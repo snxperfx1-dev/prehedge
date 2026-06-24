@@ -3651,6 +3651,7 @@ void ContextRun(const int bars)
 enum ENUM_SIG_SOURCE { SIG_ENGINE, SIG_V72, SIG_EITHER, SIG_BOTH };   // arrows / DOE / either(OR) / both(AND)
 enum ENUM_LOT_MODE   { LOT_FIXED, LOT_RISK_PCT };
 enum ENUM_SL_MODE    { SL_ENGINE, SL_ATR, SL_FIXED };
+enum ENUM_QP_EXIT_MODE { QP_PARTIAL=0, QP_FULL=1 };  // 30-min quality protection exit mode (A=50% close, B=full)
 //  SPEC AUDIT: ENUM_TP_MODE and ENUM_TRAIL_MODE removed (no TP targets, no trailing).
 enum ENUM_MIN_GRADE  { G_APLUS, G_A, G_B, G_C, G_D };
 
@@ -3716,6 +3717,14 @@ input double        InpOwnerTransferThresh = 65.0;      // Ownership transfer %:
 input bool          InpExitOnTermComplete  = true;      // EXIT: close when the terminal sequence of the campaign's S/D transition has completed (campaign naturally finished)
 input bool          InpExitOnP2CHOCH       = true;      // EXIT: close when a Phase-2 CHOCH prints against the position (internal structure proves campaign failure)
 input int           InpP2CHOCHConfirmBars  = 2;         // Bars of continued adverse structure to confirm a genuine P2 CHOCH (vs. wick noise)
+
+input group "Letra37 EA - 30-Min Trade Quality Protection"
+input bool             InpUseQualityProt  = true;        // Enable 30-min quality capital protection rule
+input int              InpQP30Min         = 30;          // Minutes after entry: if L1 ($900) not hit → activate protection SL
+input int              InpQP45Min         = 45;          // Minutes after entry: if L1 still not hit → exit escalation
+input double           InpQPRBuffer       = 0.25;        // Protection SL offset as fraction of R (entry ± 0.25R)
+input int              InpQPSwingBars     = 3;           // Bars to scan for protection trailing swing high/low
+input ENUM_QP_EXIT_MODE InpQPExitMode     = QP_PARTIAL;  // Exit escalation: PARTIAL=close 50% + trail, FULL=close 100%
 
 input group "Letra37 EA - Session / Guards"
 input bool          InpUseSession       = false;        // Restrict NEW ENTRY hours (server time) — does NOT close existing campaigns
@@ -3826,6 +3835,17 @@ bool   gMgP5Done[];  // $8600 — 20% close + activate trailing stop
 bool   gMgTrailing[];// trailing stop active (after $8600 hit)
 double gMgTrailSL[]; // last trailing SL price
 
+// --- 30-Min Trade Quality Protection — per-ticket state ---
+datetime gMgEntryTime[];      // position open time (cached from POSITION_TIME)
+datetime gMgL1Time[];         // time L1 ($900) was first reached (0 = never)
+datetime gMgL2Time[];         // time L2 ($2300) was first reached (0 = never)
+datetime gMgBETime[];         // time breakeven SL was set (= L1 time, 0 = never)
+bool     gMgProtMode[];       // true once the 30-min protection SL was activated
+bool     gMgProtExitDone[];   // true once the 45-min exit escalation has fired
+double   gMgMFE[];            // max favorable excursion seen (in R-multiples)
+double   gMgMAE[];            // max adverse  excursion seen (in R-multiples, ≤0 = loss)
+double   gMgProtExitProfit[]; // position $ profit at moment of 45-min exit (for stats)
+
 //==================================================================
 // HELPERS
 //==================================================================
@@ -3912,17 +3932,41 @@ void MgRegister(const ulong tk,const double initSL,const double tp1,const int di
    ArrayResize(gMgTicket,s+1);ArrayResize(gMgInitSL,s+1);ArrayResize(gMgTP1,s+1);ArrayResize(gMgPartialDone,s+1);ArrayResize(gMgBEDone,s+1);ArrayResize(gMgDir,s+1);
    ArrayResize(gMgP1Done,s+1);ArrayResize(gMgP2Done,s+1);ArrayResize(gMgP3Done,s+1);ArrayResize(gMgP4Done,s+1);ArrayResize(gMgP5Done,s+1);
    ArrayResize(gMgTrailing,s+1);ArrayResize(gMgTrailSL,s+1);
+   ArrayResize(gMgEntryTime,s+1);ArrayResize(gMgL1Time,s+1);ArrayResize(gMgL2Time,s+1);ArrayResize(gMgBETime,s+1);
+   ArrayResize(gMgProtMode,s+1);ArrayResize(gMgProtExitDone,s+1);
+   ArrayResize(gMgMFE,s+1);ArrayResize(gMgMAE,s+1);ArrayResize(gMgProtExitProfit,s+1);
    gMgTicket[s]=tk; gMgInitSL[s]=initSL; gMgTP1[s]=tp1; gMgPartialDone[s]=false; gMgBEDone[s]=false; gMgDir[s]=dir;
    gMgP1Done[s]=false; gMgP2Done[s]=false; gMgP3Done[s]=false; gMgP4Done[s]=false; gMgP5Done[s]=false;
    gMgTrailing[s]=false; gMgTrailSL[s]=0.0;
+   gMgEntryTime[s]=(datetime)PositionGetInteger(POSITION_TIME);
+   gMgL1Time[s]=0; gMgL2Time[s]=0; gMgBETime[s]=0;
+   gMgProtMode[s]=false; gMgProtExitDone[s]=false;
+   gMgMFE[s]=0.0; gMgMAE[s]=0.0; gMgProtExitProfit[s]=0.0;
 }
 void MgCleanup()
 {
    for(int q=ArraySize(gMgTicket)-1;q>=0;q--){
       if(!posinfo.SelectByTicket(gMgTicket[q])){
+         // --- QP: print per-trade statistics when position is fully closed ---
+         if(InpDebugExits){
+            int minsToL1 =(gMgL1Time[q]>0 && gMgEntryTime[q]>0)?(int)((gMgL1Time[q]-gMgEntryTime[q])/60):-1;
+            int minsToL2 =(gMgL2Time[q]>0 && gMgEntryTime[q]>0)?(int)((gMgL2Time[q]-gMgEntryTime[q])/60):-1;
+            int minsToBE =(gMgBETime[q]>0 && gMgEntryTime[q]>0)?(int)((gMgBETime[q]-gMgEntryTime[q])/60):-1;
+            PrintFormat("QUALITY-STATS  #%d  MinutesToL1=%s  MinutesToL2=%s  MinutesToBE=%s  MFE=%.2fR  MAE=%.2fR  ProtTriggered=%s  ProtExitProfit=%.2f",
+                        gMgTicket[q],
+                        (minsToL1>=0?IntegerToString(minsToL1):"N/A"),
+                        (minsToL2>=0?IntegerToString(minsToL2):"N/A"),
+                        (minsToBE>=0?IntegerToString(minsToBE):"N/A"),
+                        gMgMFE[q], gMgMAE[q],
+                        gMgProtMode[q]?"Y":"N",
+                        gMgProtExitProfit[q]);
+         }
          ArrayRemove(gMgTicket,q,1);ArrayRemove(gMgInitSL,q,1);ArrayRemove(gMgTP1,q,1);ArrayRemove(gMgPartialDone,q,1);ArrayRemove(gMgBEDone,q,1);ArrayRemove(gMgDir,q,1);
          ArrayRemove(gMgP1Done,q,1);ArrayRemove(gMgP2Done,q,1);ArrayRemove(gMgP3Done,q,1);ArrayRemove(gMgP4Done,q,1);ArrayRemove(gMgP5Done,q,1);
          ArrayRemove(gMgTrailing,q,1);ArrayRemove(gMgTrailSL,q,1);
+         ArrayRemove(gMgEntryTime,q,1);ArrayRemove(gMgL1Time,q,1);ArrayRemove(gMgL2Time,q,1);ArrayRemove(gMgBETime,q,1);
+         ArrayRemove(gMgProtMode,q,1);ArrayRemove(gMgProtExitDone,q,1);
+         ArrayRemove(gMgMFE,q,1);ArrayRemove(gMgMAE,q,1);ArrayRemove(gMgProtExitProfit,q,1);
       }
    }
 }
@@ -4012,6 +4056,11 @@ int OnInit()
                (InpExitOnTermComplete?"on":"off"),
                (InpExitOnP2CHOCH?"on":"off"),InpP2CHOCHConfirmBars,
                (InpUseExhaustionExit?"on":"off"));
+   PrintFormat("    QP30   : %s  protect@%dmin  exit@%dmin(%.0f%%)  R-buffer=%.2f  swingBars=%d  mode=%s",
+               (InpUseQualityProt?"ON":"OFF"),InpQP30Min,InpQP45Min,
+               (InpQPExitMode==QP_PARTIAL?50.0:100.0),
+               InpQPRBuffer,InpQPSwingBars,
+               (InpQPExitMode==QP_PARTIAL?"PARTIAL-50%":"FULL"));
    PrintFormat("    SAFETY : verifyTradeAllowed=%s  retries=%d  marginBuffer=%.0f%%  spreadGuard=%s",
                (InpVerifyTradeAllowed?"on":"off"),InpOrderRetries,InpMarginBufferPct,
                (InpMaxSpreadPoints>0?IntegerToString(InpMaxSpreadPoints)+"pts":"OFF"));
@@ -4635,6 +4684,8 @@ void ManagePositions()
       double initSL=(mi>=0?gMgInitSL[mi]:curSL);
       double risk  =MathAbs(openP-initSL); if(risk<=0 || initSL<=0) risk=atr;
       double rMult =(dir==1?(mkt-openP):(openP-mkt))/risk;
+      // QP: update running MFE/MAE in R every tick
+      if(mi>=0){ if(rMult>gMgMFE[mi]) gMgMFE[mi]=rMult; if(rMult<gMgMAE[mi]) gMgMAE[mi]=rMult; }
 
       //==============================================================
       // PROFIT MANAGEMENT — 5 levels, 20% each
@@ -4655,6 +4706,8 @@ void ManagePositions()
          // Level 1 — $900 profit: close 20% + move SL to breakeven
          if(!gMgP1Done[mi] && posProfit>=900.0){
             gMgP1Done[mi]=true;
+            if(mi>=0 && gMgL1Time[mi]==0) gMgL1Time[mi]=TimeCurrent();  // QP: record L1 hit time
+            if(mi>=0 && gMgBETime[mi]==0) gMgBETime[mi]=TimeCurrent();  // QP: BE fires with L1
             if(closeLots<posLots && trade.PositionClosePartial(tk,closeLots))
                if(InpDebugExits) Print("=== PARTIAL L1 @$900 closed ",DoubleToString(closeLots,2)," lots profit=",DoubleToString(posProfit,2));
             // Move SL to breakeven (open price + 1 point buffer)
@@ -4666,6 +4719,7 @@ void ManagePositions()
          // Level 2 — $2300 profit: close 20%
          else if(gMgP1Done[mi] && !gMgP2Done[mi] && posProfit>=2300.0){
             gMgP2Done[mi]=true;
+            if(mi>=0 && gMgL2Time[mi]==0) gMgL2Time[mi]=TimeCurrent();  // QP: record L2 hit time
             if(closeLots<posLots && trade.PositionClosePartial(tk,closeLots))
                if(InpDebugExits) Print("=== PARTIAL L2 @$2300 closed ",DoubleToString(closeLots,2)," lots");
          }
@@ -4701,6 +4755,112 @@ void ManagePositions()
             }
          }
       }
+
+      //=================================================================
+      // 30-MIN TRADE QUALITY PROTECTION (QP)
+      // If L1 ($900) is not reached within InpQP30Min minutes:
+      //   → Tighten SL to max(curSL, recentSwingLow, entry-0.25R) for longs
+      //                  min(curSL, recentSwingHigh, entry+0.25R) for shorts
+      //   → Trail that tighter stop every new bar
+      // If L1 still not reached at InpQP45Min minutes → exit escalation
+      // SL modifications fire outside the heldBars gate (safe, non-closing).
+      // Exit escalation fires before the heldBars gate (has its own time check).
+      //=================================================================
+      if(InpUseQualityProt && mi>=0){
+         int ageMin=(int)((TimeCurrent()-(datetime)PositionGetInteger(POSITION_TIME))/60);
+         bool qpL1Hit=gMgP1Done[mi];
+         curSL=PositionGetDouble(POSITION_SL);   // refresh after any partial-close SL edits above
+
+         //--- (A) PROTECTION MODE ACTIVATION: 30 min, L1 not yet hit ---
+         if(ageMin>=InpQP30Min && !qpL1Hit && !gMgProtMode[mi]){
+            gMgProtMode[mi]=true;
+            // Candidate 1 — entry ± 0.25R (spec)
+            double candR=(dir==1)?(openP-InpQPRBuffer*risk):(openP+InpQPRBuffer*risk);
+            // Candidate 2 — recent swing low/high (last InpQPSwingBars closed bars, small buffer)
+            double candSw=0.0;
+            if(dir==1){
+               int swIdx=iLowest(_Symbol,_Period,MODE_LOW,InpQPSwingBars,1);
+               if(swIdx>=0){ double lo=iLow(_Symbol,_Period,swIdx); if(lo>0) candSw=lo-0.3*atr; }
+            } else {
+               int swIdx=iHighest(_Symbol,_Period,MODE_HIGH,InpQPSwingBars,1);
+               if(swIdx>=0){ double hi=iHigh(_Symbol,_Period,swIdx); if(hi>0) candSw=hi+0.3*atr; }
+            }
+            // Most protective: long = max(curSL, candR, candSw);  short = min(...)
+            double newSL=curSL;
+            double minD=MathMax(MinStopDist()+_Point, InpMinSLAtr*0.5*atr);
+            if(dir==1){
+               newSL=MathMax(curSL, MathMax(candR, (candSw>0?candSw:curSL)));
+               if(newSL>mkt-minD) newSL=mkt-minD;            // must stay below market
+               if(newSL<=curSL)   newSL=0;                   // no improvement — skip
+            } else {
+               newSL=MathMin(curSL, MathMin(candR, (candSw>0?candSw:curSL)));
+               if(newSL<mkt+minD) newSL=mkt+minD;
+               if(newSL>=curSL)   newSL=0;
+            }
+            if(newSL!=0.0){
+               double slFinal=NormPrice(newSL);
+               if(trade.PositionModify(tk,slFinal,0.0)){
+                  if(InpDebugExits)
+                     PrintFormat("=== QP30 PROTECTION  #%d  AgeMin=%d  L1Hit=N  SL %.5f→%.5f  (0.25R=%.5f  swing=%.5f)",
+                                 tk,ageMin,curSL,slFinal,candR,candSw);
+                  curSL=slFinal;
+               }
+            } else {
+               if(InpDebugExits)
+                  PrintFormat("=== QP30 PROTECTION  #%d  AgeMin=%d  L1Hit=N  SL unchanged (already protective)",tk,ageMin);
+            }
+         }
+
+         //--- (B) PROTECTION TRAILING: every bar while protection is active and L1 not yet hit ---
+         if(gMgProtMode[mi] && !qpL1Hit){
+            curSL=PositionGetDouble(POSITION_SL);
+            double swSL=0.0;
+            if(dir==1){
+               int swIdx=iLowest(_Symbol,_Period,MODE_LOW,InpQPSwingBars,1);
+               if(swIdx>=0){ double lo=iLow(_Symbol,_Period,swIdx); if(lo>0) swSL=lo-0.3*atr; }
+            } else {
+               int swIdx=iHighest(_Symbol,_Period,MODE_HIGH,InpQPSwingBars,1);
+               if(swIdx>=0){ double hi=iHigh(_Symbol,_Period,swIdx); if(hi>0) swSL=hi+0.3*atr; }
+            }
+            if(swSL>0){
+               bool improved=(dir==1&&swSL>curSL)||(dir==-1&&swSL<curSL);
+               if(improved){
+                  double minD=MathMax(MinStopDist()+_Point, InpMinSLAtr*0.5*atr);
+                  double ts=NormPrice(swSL);
+                  bool safe=(dir==1&&ts<=mkt-minD)||(dir==-1&&ts>=mkt+minD);
+                  if(safe && trade.PositionModify(tk,ts,0.0)){
+                     if(InpDebugExits) PrintFormat("=== QP TRAIL  #%d  SL %.5f→%.5f",tk,curSL,ts);
+                     curSL=ts;
+                  }
+               }
+            }
+         }
+
+         //--- (C) EXIT ESCALATION: 45 min, L1 still not hit ---
+         if(ageMin>=InpQP45Min && !qpL1Hit && !gMgProtExitDone[mi]){
+            gMgProtExitDone[mi]=true;
+            gMgProtExitProfit[mi]=posProfit;
+            // Required QUALITY log line (spec)
+            PrintFormat("QUALITY: AgeMin=%d  L1Hit=N  MFE=%.2fR  MAE=%.2fR  ProtectionMode=%s  ExitProfit=%.2f  #%d",
+                        ageMin,gMgMFE[mi],gMgMAE[mi],gMgProtMode[mi]?"Y":"N",posProfit,tk);
+            if(InpQPExitMode==QP_FULL){
+               // Option B — full exit
+               if(!trade.PositionClose(tk) && MktClosed()) return;
+            } else {
+               // Option A — close 50%, continue trailing the remainder
+               double cl50=NormalizeLot(posLots*0.50);
+               double ml50=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+               if(cl50<ml50) cl50=ml50;
+               if(cl50>=posLots){
+                  if(!trade.PositionClose(tk) && MktClosed()) return;
+               } else {
+                  if(trade.PositionClosePartial(tk,cl50))
+                     if(InpDebugExits) PrintFormat("=== QP45 EXIT ESCALATION  #%d  50%% closed %.2f lots  profit=%.2f",tk,cl50,posProfit);
+               }
+            }
+            continue;
+         }
+      } // end InpUseQualityProt
 
       //--- minimum hold gate: never exit on the entry bar (noise) ---
       int heldBars=(int)((TimeCurrent()-(datetime)PositionGetInteger(POSITION_TIME))/MathMax(PeriodSeconds(_Period),1));
